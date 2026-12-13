@@ -2206,6 +2206,143 @@ describe Addressable::URI, "when parsing IPvFuture addresses" do
   end
 end
 
+describe Addressable::URI, "when parsing a host in brackets" do
+  [
+    "::", "::1", "1::", "1:2:3:4:5:6:7:8", "1:2:3:4:5:6:7::",
+    "::2:3:4:5:6:7:8", "1::8", "FE80::A", "fe80::200:f8ff:fe21:67cf",
+    "::ffff:127.0.0.1", "::1.2.3.4", "1:2:3:4:5:6:1.2.3.4",
+    "64:ff9b::192.0.2.33", "::255.255.255.255",
+    "v1.x", "V1.x", "vF.fe80::a", "v1.a-._~!$&'()*+,;=:"
+  ].each do |literal|
+    it "accepts the IP literal [#{literal}] and strips the brackets in " +
+        "#hostname" do
+      uri = Addressable::URI.parse("http://[#{literal}]:8080/")
+      expect(uri.host).to eq("[#{literal}]")
+      expect(uri.hostname).to eq(literal)
+      expect(uri.port).to eq(8080)
+    end
+  end
+
+  [
+    # Names and IPv4 addresses, which RFC 3986 doesn't allow in brackets
+    "127.0.0.1", "localhost", "example.com", "127.1", "2130706433",
+    "0x7f.1", "",
+    # Malformed IPv6 addresses
+    "1:2:3:4:5:6:7", "1:2:3:4:5:6:7:8:9", "1:2:3:4:5:6:7:8::",
+    "::1:2:3:4:5:6:7:8", "1::2::3", ":::", ":1", "1:", "1:::2",
+    "12345::", "::g", "::1.2.3", "::1.2.3.256", "::01.2.3.4",
+    "1.2.3.4::", "1:2:3:4:5:6:7:1.2.3.4", "::1.2.3.4:1",
+    # Malformed IPvFuture literals
+    "v.x", "v1.", "v1x", "vg.x", "v1.x/y", "v1.%41",
+    # Zone identifiers, from RFC 6874, which isn't supported
+    "fe80::1%25en0"
+  ].each do |literal|
+    it "raises for [#{literal}], which isn't an IP literal" do
+      expect do
+        Addressable::URI.parse("http://[#{literal}]/")
+      end.to raise_error(Addressable::URI::InvalidURIError)
+    end
+  end
+
+  [
+    "example[.]com", "[::1]x", "x[::1]", "[::1", "::1]", "[[::1]]",
+    "[::1][::2]"
+  ].each do |host|
+    it "raises for brackets that don't enclose the whole host, " +
+        "as in #{host}" do
+      expect do
+        Addressable::URI.new(scheme: "http", host: host)
+      end.to raise_error(Addressable::URI::InvalidURIError)
+    end
+  end
+
+  it "raises when parsing a URI whose host is a name in brackets" do
+    expect do
+      Addressable::URI.parse("http://[localhost]:8080/path")
+    end.to raise_error(Addressable::URI::InvalidURIError, /\[localhost\]/)
+  end
+
+  it "raises when setting the host to a name in brackets, and leaves the " +
+      "URI unchanged" do
+    uri = Addressable::URI.parse("http://example.com/")
+    expect do
+      uri.host = "[127.0.0.1]"
+    end.to raise_error(Addressable::URI::InvalidURIError)
+    expect(uri.to_s).to eq("http://example.com/")
+  end
+
+  it "raises when setting the hostname to a name in brackets" do
+    uri = Addressable::URI.parse("http://example.com/")
+    expect do
+      uri.hostname = "[localhost]"
+    end.to raise_error(Addressable::URI::InvalidURIError)
+  end
+
+  it "raises when setting the hostname to a value with a colon that " +
+      "isn't an IPv6 address" do
+    uri = Addressable::URI.parse("http://example.com/")
+    expect do
+      uri.hostname = "example.com:8080"
+    end.to raise_error(Addressable::URI::InvalidURIError)
+  end
+
+  it "raises when setting the authority to one with a name in brackets" do
+    uri = Addressable::URI.parse("http://example.com/")
+    expect do
+      uri.authority = "user@[127.0.0.1]:8080"
+    end.to raise_error(Addressable::URI::InvalidURIError)
+  end
+
+  it "raises when joining a reference whose host is a name in brackets" do
+    expect do
+      Addressable::URI.join("http://example.com/", "//[localhost]/")
+    end.to raise_error(Addressable::URI::InvalidURIError)
+  end
+
+  it "still normalizes an IPv6 host" do
+    uri = Addressable::URI.parse("HTTP://[FE80::A]:80/")
+    expect(uri.normalize.to_s).to eq("http://[fe80::a]/")
+  end
+
+  # A pct-encoded bracket in a registered name is part of the name, so it
+  # stays pct-encoded: decoded, it would make the normalized host a
+  # malformed IP literal.
+  {
+    "http://a%5Db.example/" => "http://a%5Db.example/",
+    "http://a%5Bb%5D.example/" => "http://a%5Bb%5D.example/",
+    "http://A%5bB%5d.example/" => "http://a%5Bb%5D.example/",
+    "http://xn--mn%5Dchen-n2a.example/" => "http://xn--mn%5Dchen-n2a.example/"
+  }.each do |input, normalized|
+    it "keeps the brackets in #{input} pct-encoded when normalizing" do
+      uri = Addressable::URI.parse(input)
+      expect(uri.normalize.to_s).to eq(normalized)
+      # This version still decodes an A-label with a pct-encoded character
+      # for display, so only the hosts without one display unchanged.
+      unless input.include?("xn--")
+        expect(uri.display_uri.to_s).to eq(normalized)
+      end
+      expect(Addressable::URI.parse(normalized).normalize.to_s).to eq(
+        normalized
+      )
+    end
+  end
+
+  it "checks a long host in brackets in linear time" do
+    [
+      "[" + "1:" * 50_000 + "1]", "[" + "a" * 100_000 + "]",
+      "[v1." + "a" * 100_000 + "/]", "[" + "::" * 50_000 + "]",
+      "[::" + "1." * 50_000 + "]"
+    ].each do |host|
+      started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+      expect do
+        Addressable::URI.new(scheme: "http", host: host)
+      end.to raise_error(Addressable::URI::InvalidURIError)
+      elapsed = Process.clock_gettime(Process::CLOCK_MONOTONIC) - started
+      expect(elapsed).to be < 1
+    end
+  end
+end
+
 describe Addressable::URI, "when parsed from " +
     "'http://example.com/'" do
   before do
@@ -4956,6 +5093,105 @@ describe Addressable::URI, "when parsed from '?'" do
 
   it "should have a 'null' origin" do
     expect(@uri.origin).to eq('null')
+  end
+end
+
+describe Addressable::URI, "when a setter raises an error" do
+  def snapshot(uri)
+    components = [
+      :scheme, :user, :password, :userinfo, :host, :port, :authority, :path,
+      :query, :fragment, :site, :origin, :to_s
+    ]
+    state = components.map { |component| uri.send(component) }
+    state << uri.normalize.to_s << uri.hash
+  end
+
+  [
+    ["mailto:x@y", :origin=, "https://o.example"],
+    ["http://example.com/", :origin=, "ftp://exa mple.com"],
+    ["http://example.com/", :host=, "evil.example/@"],
+    ["http://example.com", :host=, nil],
+    ["http://user@example.com/", :host=, nil],
+    ["http://example.com/", :hostname=, "a b"],
+    ["http://example.com/", :tld=, "a b"],
+    ["http://example.com/", :authority=, "exa mple.com"],
+    ["http://example.com/", :site=, "http://a b"],
+    ["http://example.com/a", :scheme=, "1http"],
+    ["/path", :user=, "alice"],
+    ["/path", :password=, "secret"],
+    ["/path", :userinfo=, "alice:secret"],
+    ["/path", :port=, 8080],
+    ["/a", :path=, "//b"],
+    ["http://example.com/?q=1#f", :port=, "bogus"]
+  ].each do |uri, setter, value|
+    it "should leave '#{uri}' unchanged when #{setter} #{value.inspect} raises" do
+      fresh = Addressable::URI.parse(uri)
+      expected = snapshot(fresh)
+      [false, true].each do |warm|
+        target = Addressable::URI.parse(uri)
+        snapshot(target) if warm
+        expect do
+          target.send(setter, value)
+        end.to raise_error(Addressable::URI::InvalidURIError)
+        expect(snapshot(target)).to eq(expected)
+        expect(target).to eq(fresh)
+      end
+    end
+  end
+
+  it "should leave the URI unchanged when validation raises at the end " +
+      "of defer_validation" do
+    uri = Addressable::URI.parse("http://example.com/")
+    expected = snapshot(uri)
+    expect do
+      uri.defer_validation do
+        uri.user = "alice"
+        uri.host = nil
+      end
+    end.to raise_error(Addressable::URI::InvalidURIError)
+    expect(snapshot(uri)).to eq(expected)
+  end
+
+  it "should leave the URI unchanged when the defer_validation block raises" do
+    uri = Addressable::URI.parse("http://example.com/")
+    expected = snapshot(uri)
+    expect do
+      uri.defer_validation do
+        uri.host = "other.example"
+        raise ArgumentError, "stop"
+      end
+    end.to raise_error(ArgumentError)
+    expect(snapshot(uri)).to eq(expected)
+  end
+
+  it "should restore the URI from the outermost defer_validation block" do
+    uri = Addressable::URI.parse("http://example.com/")
+    expected = snapshot(uri)
+    expect do
+      uri.defer_validation do
+        uri.host = "other.example"
+        uri.defer_validation do
+          uri.user = "alice"
+        end
+        uri.host = nil
+      end
+    end.to raise_error(Addressable::URI::InvalidURIError)
+    expect(snapshot(uri)).to eq(expected)
+  end
+
+  it "should keep the changes of setters that succeed" do
+    uri = Addressable::URI.parse("http://example.com/")
+    uri.host = "other.example"
+    expect { uri.port = "bogus" }.to raise_error(Addressable::URI::InvalidURIError)
+    expect(uri.to_s).to eq("http://other.example/")
+  end
+
+  it "should still raise FrozenError from a frozen URI's setters" do
+    uri = Addressable::URI.parse("http://example.com/").freeze
+    expect { uri.host = "other.example" }.to raise_error(
+      defined?(FrozenError) ? FrozenError : RuntimeError
+    )
+    expect(uri.to_s).to eq("http://example.com/")
   end
 end
 
